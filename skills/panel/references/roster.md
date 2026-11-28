@@ -45,4 +45,4 @@ A voice is a saved, private profile of a real person (`voice.md`), run with the 
 - **Remove** with `-name`.
 
 ## Learnings adjustments
-Check `<state>/learnings.md` (see SKILL.md, Where state lives). An optional role with no accepted findings in its last 5 runs on this work type can be skipped; say so in the announcement. Never auto-skip the always-on roles (`intent-correctness`, `simplifier`), and never auto-skip `security` or `skeptic` when their condition holds.
+Check `<state>/learnings.md` (see SKILL.md, Where state lives), including its "Role yield by work type" table, which keeps the history of runs moved to a digest. An optional role with no accepted findings in its last 5 runs on this work type can be skipped; say so in the announcement. Never auto-skip the always-on roles (`intent-correctness`, `simplifier`), and never auto-skip `security` or `skeptic` when their condition holds.
