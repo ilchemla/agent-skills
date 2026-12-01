@@ -13,19 +13,6 @@ description: >
 
 Efficiently process PR review comments from Qodo PR Agent through a structured 4-phase workflow: **Wait → Analyze → Confirm → Execute**.
 
-## Key Features
-
-- 🎯 **Severity-based prioritization** (CRITICAL → HIGH → MEDIUM → LOW)
-- 🧪 **Automatic test integration** and CI check fixing
-- 📦 **Smart commit strategy** (functional vs cosmetic separation)
-- 💬 **Standardized reply templates**
-- 🧾 **Structured findings** from Qodo's own record (`qodo read pr-review-session findings`), not scraped HTML
-- 🎯 **Head-SHA freshness**: works only on a review of the code that is actually on the PR
-- ✅ **Outcomes recorded in Qodo** (`mark-implemented` / `dismiss`), which also resolves the PR threads and clears the merge block
-- 🔍 **Multi-issue detection** and verification
-- 🔄 **Fresh data verification** for completion
-- ⏳ **Auto-wait for Qodo review** via cron polling when review is still generating
-
 ## Prerequisites
 
 **GitHub CLI Required:**
@@ -66,6 +53,7 @@ it prints a trace line.
 - **Phase 0 (Wait) uses CronCreate/CronDelete**: the cron job must self-delete once the review is detected
 - **Phase 2 (Confirm) MUST run in parent process** - never use AskUserQuestion in sub-agents
 - **CRITICAL/HIGH fixes require passing tests** - cannot skip
+- **Never push failing tests**; **never analyze findings inline** in the parent process (one sub-agent each)
 - **All sub-issues** in multi-issue comments must be addressed
 - **Fresh verification** confirms zero unresolved items before completion
 
@@ -108,17 +96,9 @@ Qodo's review takes a few minutes to generate after a PR is opened.
 Compare SHAs against the PR's `headRefOid` from `gh pr view`, never local `HEAD` alone. A result with
 `qar_operation_result_truncated` is incomplete: say so and do not treat it as clean.
 
-*Fallback path:* Qodo posts a placeholder comment containing "Looking for bugs?" / "An AI review agent
-is analyzing this pull request" while it works, and replaces it once ready.
-- Fetch Qodo bot comments on the PR:
-  ```bash
-  gh api repos/{owner}/{repo}/issues/{pr_number}/comments | jq '[.[] |
-    select(.user.login == "qodo-code-review[bot]" or .user.login == "qodo-merge[bot]")
-  ]'
-  ```
-- **Review is ready** if: Qodo comments exist AND none contain the placeholder text ("Looking for bugs?" or "An AI review agent is analyzing") AND the latest Qodo review comment names the PR's `headRefOid` (full or short SHA). If it names an older SHA, the review is stale: trigger a re-review (Phase 3, Step 9). If no Qodo comment names any SHA, say freshness cannot be confirmed and ask before going on
-- **After a re-review trigger** (Phase 3, Step 9): use Step 9's stricter rule instead, so the previous review is not mistaken for the new one.
-- **Review is NOT ready** if: No Qodo comments exist, OR comments contain the placeholder text
+*Fallback path:* ready when Qodo's comments show no placeholder ("Looking for bugs?" / "An AI review agent
+is analyzing") and the latest one names the PR's `headRefOid`; an older SHA is stale (trigger, Step 9); no SHA
+at all: ask before going on. Exact calls: [Qodo Parsing Guide](references/qodo-parsing.md#readiness-phase-0).
 
 **Step 2: If Not Ready, Set Up Polling via `/loop`**
 - Use CronCreate to schedule a polling job every 2 minutes:
@@ -360,12 +340,8 @@ Then wait for the new review as in Phase 0. On the structured path the head-SHA 
 
 ## Severity Classification
 
-| Severity | Qodo Indicators | Keywords | Priority |
-|----------|-----------------|----------|----------|
-| **CRITICAL** | ⛨ Security, 🐞 Bug (security) | security, vulnerability, injection, XSS, SQL | Must fix first |
-| **HIGH** | 🐞 Bug, ⛯ Reliability | bug, error, crash, fail, memory leak | Should fix |
-| **MEDIUM** | 📘 Rule violation, ✓ Correctness | performance, refactor, code smell, rule violation | Recommended |
-| **LOW** | 📎 Requirement gaps (minor) | style, nit, formatting, typo | Optional |
+Fallback path: severity comes from Qodo's badges (⛨ Security → CRITICAL, 🐞 Bug / ⛯ Reliability → HIGH,
+📘 Rule / ✓ Correctness → MEDIUM, 📎 minor gap → LOW).
 
 **Structured path mapping** (from `category` + `action_level`):
 
@@ -382,99 +358,24 @@ The sub-agent may raise or lower one step when the code disagrees with Qodo's gr
 
 For Qodo badge-to-severity mapping, see [Qodo Parsing Guide](references/qodo-parsing.md). For detailed classification rules, see [Severity Guide](references/severity-guide.md).
 
-## Qodo-Specific Handling
+## Qodo-Specific Handling (fallback path)
 
-For detailed parsing instructions (API calls, HTML structure, badge detection, deduplication), see the [Qodo Parsing Guide](references/qodo-parsing.md). Read it during Phase 1 Step 2 when fetching and parsing comment data.
-
-**Key points:**
-- Qodo posts in **two locations** (general summary + inline comments): fetch both
-- Deduplicate by `file:line:title` before launching sub-agents
-- Extract Agent Prompt sections as primary fix guidance
-- Use Qodo reply format for responses (see [Reply Templates](references/reply-templates.md))
-
-## Quick Examples
-
-**Example 1: Review already ready (structured path)**
-```
-/qodo-pr-resolver
-
-→ Pre-check: All code pushed ✓, checkout matches PR head ✓
-→ Phase 0: qodo CLI 2.1.0, logged in → structured path
-→ Phase 0: review_session completed at head a1b2c3d ✓
-
-→ Phase 1: 2 open findings (1 action_required, 1 remediation_recommended)
-→ Phase 1: Launching 2 sub-agents in parallel to analyze each finding...
-→ Phase 1: All sub-agents complete. Findings annotated with severity.
-
-→ Phase 2: AskUserQuestion (multi-select): "Which Qodo findings should I fix?"
-   User: selects HIGH service.py:42; MEDIUM utils.py:18 stays "defer"
-
-→ Phase 3: Fix #1 (HIGH) → commit ✓
-→ Phase 3: Running tests ✓
-→ Phase 3: Pushing all commits...
-→ Phase 3: Approved: qodo pr-review-session dismiss --reason deferred (1 finding) ✓
-→ Phase 3: Posted /agentic_review, polling for a review at the new head...
-→ Summary: 1 HIGH fixed (awaiting Qodo re-attribution), 1 MEDIUM deferred
-→ PR: https://github.com/owner/repo/pull/123
-```
-
-**Example 2: Review still generating (polling)**
-```
-/qodo-pr-resolver
-
-→ Checking Qodo review status... review_session.status = started
-→ Setting up polling every 2 minutes...
-→ Cron job created. You can keep working; I'll notify you when the review is ready.
-
-  [2 minutes later - cron fires]
-→ Polling... Qodo review still generating.
-
-  [2 more minutes - cron fires]
-→ Polling... Review is ready! Deleting cron job.
-→ Running /qodo-pr-resolver...
-→ [Proceeds with Phase 1: Analyze → Confirm → Execute]
-```
+Qodo posts in two locations (general summary + inline comments): fetch both, deduplicate by `file:line:title`,
+use the Agent Prompt sections as fix guidance and Qodo's reply format. Details: [Qodo Parsing Guide](references/qodo-parsing.md),
+read during Phase 1 Step 2. Worked runs: [Examples and Best Practices](references/examples-and-practices.md).
 
 ## Reference Documentation
 
-**Core Guides:**
-- [Qodo Parsing Guide](references/qodo-parsing.md) - Comment fetching, HTML parsing, badge detection, deduplication
-- [Severity Classification Guide](references/severity-guide.md) - Detailed severity rules and examples
-- [Reply Templates](references/reply-templates.md) - Standard professional response templates
-- [Commit Strategy](references/commit-strategy.md) - Conventional Commits and batching strategy
-
-**Technical References:**
-- [GitHub API Reference](references/api-reference.md) - All `gh` CLI commands used
-- [Test Integration](references/test-integration.md) - Test detection, execution, failure handling
-
-**Advanced Usage:**
-- [Troubleshooting Guide](references/troubleshooting.md) - Common issues and solutions
-- [Advanced Usage](references/advanced-usage.md) - Custom filters, batch processing, integrations
+- [Qodo Parsing Guide](references/qodo-parsing.md): fallback-path fetching, readiness, HTML parsing, badges, dedup
+- [Severity Guide](references/severity-guide.md), [Reply Templates](references/reply-templates.md), [Commit Strategy](references/commit-strategy.md)
+- [GitHub API Reference](references/api-reference.md), [Test Integration](references/test-integration.md)
+- [Troubleshooting](references/troubleshooting.md), [Advanced Usage](references/advanced-usage.md)
+- [Examples and Best Practices](references/examples-and-practices.md): worked runs and per-phase habits
 
 ## Best Practices
 
-### Analysis Phase
-- **One sub-agent per issue**: Each Qodo issue gets its own Agent(subagent_type="general-purpose") call; never analyze issues inline in the parent process
-- **Launch all at once**: Put all Agent tool calls in a single response so they run concurrently
-- **Pass full context**: Each sub-agent needs the file path, line range, and the finding ID with its description and evidence (fallback path: raw HTML body and comment IDs)
-- **Severity first**: Classify before recommending action
-- **Detect multi-issue**: Look for "AND", "also", "additionally"
-- **Include CI checks**: Analyze failing checks alongside comments
-
-### Confirmation Phase
-- **Always use AskUserQuestion**: Never skip confirmation: this is a hard gate before Phase 3 (only a valid caller's go answers it)
-- **One multi-select question**: findings in Qodo's order, nothing pre-selected, recommendation in each description
-- **Smart defaults**: If user says "go ahead" → CRITICAL/HIGH=fix, MEDIUM=defer, LOW=fix(batch)
-
-### Execution Phase
-- **One commit per fix**: Apply → commit for each issue before moving to the next
-- **Preserve Qodo's order**: Process issues in Qodo's original order, not re-sorted by severity
-- **Verify multi-issue**: Confirm ALL sub-issues addressed
-- **Test before push**: NEVER push failing tests
-- **Use templates**: Consistent professional replies
-- **Record outcomes in Qodo**: `dismiss` / `mark-implemented` only after the user approves the exact command (or a valid caller's go, for `mark-implemented` only)
-- **Show PR URL**: Print the PR link at the end
-- **Fresh verification**: Always re-fetch to confirm completion
+Per-phase habits (one sub-agent per issue, all launched at once, smart "go ahead" defaults, one commit
+per fix, re-fetch to confirm): see [Examples and Best Practices](references/examples-and-practices.md).
 
 ## Gotchas
 
