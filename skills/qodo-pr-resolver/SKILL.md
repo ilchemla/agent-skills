@@ -48,7 +48,7 @@ it prints a trace line.
 
 **⚠️ IMPORTANT:**
 - Only **open findings** are processed (`attribution_status` open, or unresolved threads on the fallback path)
-- **Only a review at the PR head counts**: `review_session.status == "completed"` and `commit_sha` equals the PR's `headRefOid`
+- **Only a review at the PR head counts**: the newest run is `completed` with `review_complete: true` and `commit_sha` equals the PR's `headRefOid`. A skip is not a review
 - **Qodo write tools need explicit approval**: `mark-implemented` and `dismiss` change Qodo's record and the PR; run them only for the outcomes the user approved in Phase 2
 - **Phase 0 (Wait) uses CronCreate/CronDelete**: the cron job must self-delete once the review is detected
 - **Phase 2 (Confirm) MUST run in parent process** - never use AskUserQuestion in sub-agents
@@ -82,16 +82,19 @@ Qodo's review takes a few minutes to generate after a PR is opened.
 
 **Step 1: Check Review Readiness**
 
-*Structured path:* read `review_session` from
-`qodo read pr-review-session findings --pr-url <url> --json`:
+*Structured path:* read `qodo read pr-review-session findings --pr-url <url> --json --extended`
+(`--extended` adds `review_runs`, newest first, each with `review_effort`). Judge by the newest run
+(`review_runs[0]`, else `review_session`):
 
-| `review_session` | Meaning | Action |
+| Newest run | Meaning | Action |
 |---|---|---|
-| `null` | No review yet | Not ready: poll (Step 2), or trigger one (Step 9 trigger) if none is coming |
+| none (`review_session` is `null`) | No review yet | Not ready: poll (Step 2), or trigger one (Step 9 trigger) if none is coming |
 | `status: started` | Running | Not ready: poll |
-| `status: completed`, `commit_sha` == PR `headRefOid` | Fresh | Ready: Phase 1 |
-| `status: completed`, other `commit_sha` | Stale (a push since) | Not ready: trigger a re-review (Phase 3, Step 9) and poll |
-| `failed`, `aborted`, `skipped`, `superseded` | No usable review | Tell the user; trigger once, then poll |
+| `status: completed`, `commit_sha` == PR `headRefOid`, `review_complete: true` | Fresh | Ready: Phase 1 |
+| At the head: `status: completed` with `review_effort: skip` and `review_complete: false`, or `status: skipped` | Qodo skipped this commit (a trivial change, or a merge of the base) | No clean review, and do not trigger: a new run is skipped again. If the last real review (newest completed run without `review_effort: skip`) left open findings, resolve those (Phase 1); otherwise tell the user "Qodo skipped this commit" and stop |
+| `status: completed` at the head, not `review_complete`, not a skip | Not finished | Not ready: poll |
+| `completed` or `skipped`, other `commit_sha` | Stale (a push since) | Not ready: trigger a re-review (Phase 3, Step 9) and poll |
+| `failed`, `aborted`, `superseded` | No usable review | Tell the user; trigger once, then poll |
 
 Compare SHAs against the PR's `headRefOid` from `gh pr view`, never local `HEAD` alone. A result with
 `qar_operation_result_truncated` is incomplete: say so and do not treat it as clean.
@@ -105,14 +108,16 @@ at all: ask before going on. Exact calls: [Qodo Parsing Guide](references/qodo-p
   ```
   CronCreate with cron expression "*/2 * * * *" and prompt:
   "Check if Qodo review is ready on PR #<actual_number> in <actual_owner>/<actual_repo>.
-   Structured path: run `qodo read pr-review-session findings --pr-url <actual_url> --json 2>/dev/null`
-   from outside the repo; ready when review_session.status is completed and commit_sha equals
-   `gh pr view <actual_url> --json headRefOid -q .headRefOid`.
+   Structured path: run `qodo read pr-review-session findings --pr-url <actual_url> --json --extended 2>/dev/null`
+   from outside the repo; the head is `gh pr view <actual_url> --json headRefOid -q .headRefOid`. Ready when
+   the newest run (review_runs[0], else review_session) is completed at the head with review_complete true.
+   A skip at the head (completed with review_effort skip, or status skipped) ends the poll: delete this cron
+   (CronDelete) and run /qodo-pr-resolver, whose Phase 0 handles a skip without triggering.
    Fallback path: fetch gh api repos/<actual_owner>/<actual_repo>/issues/<actual_number>/comments;
    ready when Qodo's comment no longer contains 'Looking for bugs?' or 'An AI review agent is analyzing'
    and that comment names <actual_head_sha>.
    When ready: delete this cron job (CronDelete) and run /qodo-pr-resolver to process it.
-   Stop if review_session.status is failed, aborted, skipped or superseded, or 20 minutes have passed since
+   Stop if the newest run is failed, aborted or superseded, or 20 minutes have passed since
    <actual_start_time> with no ready review at head: delete this cron (CronDelete), report the state and the PR link.
    If still not ready, report status and wait for next poll."
   NOTE: Replace all placeholders with actual resolved values before creating the cron.
@@ -306,6 +311,8 @@ review summary, so no GitHub replies are needed on this path.
     --explanation "Tracked in <issue>; out of scope for this PR" --json
   qodo pr-review-session mark-implemented --finding-ids <id>,<id> --json
   ```
+- On repos that arm auto-merge from Qodo's approval label, recording the last open finding's outcome on an
+  approved PR may merge it: say so before recording.
 - Check the per-finding `results` in the output: an already-closed id comes back with its own outcome
   rather than failing the call. Report any that did not change.
 
@@ -334,7 +341,7 @@ Before posting:
 - Read the PR's head SHA from GitHub (`gh pr view {pr_number} --json headRefOid -q .headRefOid`), not local `HEAD`, and check it matches local `HEAD`; if not, the push did not land, so stop and say so.
 - If a `/agentic_review` comment already exists after the last push and no Qodo update names that SHA yet, a re-review is already pending: do not post another, just wait.
 
-On an open PR, post the trigger only if no run at the new head has started after about 5 minutes: on the structured path `review_session.commit_sha` is still not the new head; on the fallback path no Qodo placeholder or comment naming the new head has appeared. A run at the new head that ends `failed`, `aborted`, `skipped` or `superseded` counts as none: post the trigger once, then wait for the new run. With no trigger posted, readiness is Phase 0's rule; the stricter after-the-trigger rule below applies only once a trigger was posted.
+On an open PR, post the trigger only if no run at the new head has started after about 5 minutes: on the structured path `review_session.commit_sha` is still not the new head; on the fallback path no Qodo placeholder or comment naming the new head has appeared. A run at the new head that ends `failed`, `aborted` or `superseded` counts as none: post the trigger once, then wait for the new run. A skip at the new head (either shape in Phase 0) is terminal, since a small fix can itself be skipped as trivial: do not trigger, stop waiting, and report "fixes pushed; Qodo skipped the new commit, so findings stay in their recorded state". With no trigger posted, readiness is Phase 0's rule; the stricter after-the-trigger rule below applies only once a trigger was posted.
 
 Then wait for the new review as in Phase 0. On the structured path the head-SHA rule already excludes the previous review. On the fallback path use one stricter readiness rule: the previous review stays visible, so it must not count. Note the trigger comment's ID and time; the re-review is ready only when a comment by the Qodo bot created after the trigger names the exact head SHA (Qodo posts "Code review by qodo was updated up to the latest commit <sha>") and no placeholder is showing. Put the SHA, the trigger time and this rule in the cron prompt too. On either path, stop waiting after about 20 minutes: delete the cron and report that no re-review arrived, with the trigger comment's link, instead of polling forever. Then confirm each fixed finding now shows `implemented`, and run this skill again on any new findings. Skip this step when nothing was pushed.
 
@@ -383,7 +390,7 @@ per fix, re-fetch to confirm): see [Examples and Best Practices](references/exam
 - `qodo update` never crosses a major version: a 1.x CLI reports "up to date" while the skill needs 2.0+.
 - Structured findings carry no GitHub comment IDs: close them through Qodo's tools, not thread replies.
 - `mark-implemented` clears the merge gate without a review checking the fix: prefer re-attribution.
-- Only a completed review whose `commit_sha` is the PR head counts; an older run describes other code.
+- Only a completed review whose `commit_sha` is the PR head counts; an older run describes other code, and a skip at the head (`review_effort: skip` or `status: skipped`) reviewed nothing.
 
 ## Related skills
 
