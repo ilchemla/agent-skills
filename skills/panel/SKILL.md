@@ -164,7 +164,7 @@ Append one entry to `<state>/learnings.md` (create it with a one-line header if 
 - voice: <name: findings accepted/reported, corrections ("X wouldn't say that")>
 ```
 A correction to a voice is also recorded on the voice itself (voice.md section 3).
-If the same correction appears 3 times, **propose** a concrete edit to the relevant playbook or this file and apply it only after the user approves. Never change the skill's own files silently.
+If the same correction appears 3 times, **propose** a concrete edit to the relevant playbook or this file and apply it only after the user approves. If `~/.claude/memory/AGENTS.md` has a Skill proposals section, follow it instead: file the proposal and offer a separate session, never edit the skill in this one. Never change the skill's own files silently.
 
 ## Guardrails
 - Reviewers are read-only on the artifacts and on every external system. They write only their own findings file. This is enforced by instruction, not by tool permissions.
